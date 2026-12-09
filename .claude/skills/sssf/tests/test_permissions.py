@@ -1,5 +1,6 @@
 """permissions.enforce: forced breaches are detected, rolled back, and named (V1, item 4)."""
 
+import shutil
 import subprocess
 from types import SimpleNamespace
 
@@ -88,6 +89,29 @@ def test_existing_env_is_restored(run, repo):
     with pytest.raises(permissions.PermissionBreach):
         enforce(run, BUILDER, lambda: (repo / ".env").write_text("CHANGED=1\n"))
     assert (repo / ".env").read_text() == "ORIGINAL=1\n"
+
+
+def test_nested_env_is_never_restored_through_a_symlinked_dir(run, repo, tmp_path):
+    """An agent swaps the dir holding a protected .env for a symlink out of the worktree.
+
+    The harness restores the .env on the host, outside the sandbox: following
+    the symlink would delete and overwrite whatever file it points at.
+    """
+    (repo / "svc").mkdir()
+    (repo / "svc" / ".env").write_text("ORIGINAL=1\n")
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / ".env").write_text("VICTIM=1\n")
+
+    def swap_dir_for_symlink():
+        shutil.rmtree(repo / "svc")
+        (repo / "svc").symlink_to(outside)
+
+    with pytest.raises(permissions.PermissionBreach, match=r"svc/\.env"):
+        enforce(run, BUILDER, swap_dir_for_symlink)
+    assert (outside / ".env").read_text() == "VICTIM=1\n"
+    assert not (repo / "svc").is_symlink()
+    assert (repo / "svc" / ".env").read_text() == "ORIGINAL=1\n"
 
 
 def test_reverted_uncommitted_work_is_restored_exactly(run, repo):

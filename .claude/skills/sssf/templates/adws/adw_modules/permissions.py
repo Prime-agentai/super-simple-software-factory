@@ -221,13 +221,31 @@ def grader_violation(run, path: str) -> str:
     return ""
 
 
+def _unlink_symlinked_parents(root: Path, target: Path) -> None:
+    """Remove any symlink standing where `target`'s parent dirs should be.
+
+    A watched ignored file was snapshotted at a real path (git does not list
+    paths beneath a symlink), so a symlink on that path now is the agent's
+    doing. The harness restores on the host: writing through it would land
+    wherever the agent pointed it. Removing it is the rollback.
+    """
+    for parent in reversed(target.relative_to(root).parents[:-1]):
+        if (root / parent).is_symlink():
+            (root / parent).unlink()
+            return
+
+
 def _roll_back(run, path: str, before: Snapshot) -> str:
     """Put one path back exactly as it was before the agent ran."""
     cwd = run.repo_root
     target = Path(cwd) / path
     if path in before.ignored:
+        _unlink_symlinked_parents(Path(cwd), target)
+        target.parent.mkdir(parents=True, exist_ok=True)
         target.unlink(missing_ok=True)       # never write through a symlink the agent left
-        target.write_bytes(before.ignored[path])
+        fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+        with os.fdopen(fd, "wb") as f:
+            f.write(before.ignored[path])
         return "restored"
     if _git_ok(["cat-file", "-e", f"{before.tree}:{path}"], cwd):
         ok = _git_ok(["restore", f"--source={before.tree}", "--worktree", "--", path], cwd)
