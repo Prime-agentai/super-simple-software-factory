@@ -54,6 +54,7 @@ from __future__ import annotations
 import os
 import re
 import shutil
+import stat
 import subprocess
 import tempfile
 from dataclasses import dataclass, field
@@ -69,11 +70,31 @@ class PermissionBreach(RuntimeError):
     """An agent modified a path it was not permitted to modify."""
 
 
+MAX_WATCHED_BYTES = 1 << 20     # larger watched files are fingerprinted, not read
+
+
+@dataclass(frozen=True)
+class Link:
+    """A watched file that is a symlink, recorded by where it points. Never followed."""
+
+    target: str
+
+
+@dataclass(frozen=True)
+class Oversized:
+    """A watched file too large to keep: its stat, which any rewrite changes (ctime included)."""
+
+    size: int
+    mtime_ns: int
+    ctime_ns: int
+    inode: int
+
+
 @dataclass
 class Snapshot:
     head: str                                   # HEAD when the snapshot was taken
     tree: str                                   # git tree of the full working state
-    ignored: dict[str, bytes] = field(default_factory=dict)   # watched ignored files
+    ignored: dict[str, bytes | Link | Oversized] = field(default_factory=dict)   # watched ignored files
 
 
 def _git(args: list[str], cwd, env=None) -> str:
@@ -124,10 +145,31 @@ def snapshot(run, head: str | None = None) -> Snapshot:
     for path in _git(["ls-files", "--others", "--ignored", "--exclude-standard", "--",
                       *WATCHED_IGNORED], cwd).splitlines():
         try:
-            ignored[path] = (Path(cwd) / path).read_bytes()
+            ignored[path] = _read_watched(Path(cwd) / path)
         except OSError:
             pass
     return Snapshot(head=head, tree=_working_tree(cwd), ignored=ignored)
+
+
+def _read_watched(path: Path) -> bytes | Link | Oversized:
+    """One watched ignored file, read without following anything an agent planted.
+
+    The harness reads these on the host. A symlink is recorded, not followed:
+    followed, it reads whatever the agent named, a host secret or /dev/zero
+    (a read that never ends). git lists only regular files and symlinks, and
+    anything else found here is refused. A huge file, sparse ones included,
+    is fingerprinted rather than loaded into memory.
+    """
+    if path.is_symlink():
+        return Link(os.readlink(path))
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, "rb") as f:
+        st = os.fstat(f.fileno())
+        if not stat.S_ISREG(st.st_mode):
+            raise OSError(f"{path} is not a regular file")
+        if st.st_size > MAX_WATCHED_BYTES:
+            return Oversized(st.st_size, st.st_mtime_ns, st.st_ctime_ns, st.st_ino)
+        return f.read(MAX_WATCHED_BYTES + 1)
 
 
 def changed(before: Snapshot, after: Snapshot, cwd) -> list[str]:
@@ -240,12 +282,18 @@ def _roll_back(run, path: str, before: Snapshot) -> str:
     cwd = run.repo_root
     target = Path(cwd) / path
     if path in before.ignored:
+        saved = before.ignored[path]
+        if isinstance(saved, Oversized):
+            return f"could not restore (over {MAX_WATCHED_BYTES} bytes, so never copied)"
         _unlink_symlinked_parents(Path(cwd), target)
         target.parent.mkdir(parents=True, exist_ok=True)
         target.unlink(missing_ok=True)       # never write through a symlink the agent left
+        if isinstance(saved, Link):
+            os.symlink(saved.target, target)
+            return "restored"
         fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
         with os.fdopen(fd, "wb") as f:
-            f.write(before.ignored[path])
+            f.write(saved)
         return "restored"
     if _git_ok(["cat-file", "-e", f"{before.tree}:{path}"], cwd):
         ok = _git_ok(["restore", f"--source={before.tree}", "--worktree", "--", path], cwd)

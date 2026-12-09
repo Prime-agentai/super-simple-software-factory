@@ -1,7 +1,9 @@
 """permissions.enforce: forced breaches are detected, rolled back, and named (V1, item 4)."""
 
+import os
 import shutil
 import subprocess
+import threading
 from types import SimpleNamespace
 
 import pytest
@@ -89,6 +91,54 @@ def test_existing_env_is_restored(run, repo):
     with pytest.raises(permissions.PermissionBreach):
         enforce(run, BUILDER, lambda: (repo / ".env").write_text("CHANGED=1\n"))
     assert (repo / ".env").read_text() == "ORIGINAL=1\n"
+
+
+def test_snapshot_never_reads_through_an_env_symlink(run, repo, tmp_path):
+    """The harness snapshots on the host after the agent ran, outside the sandbox.
+
+    Following an agent's `.env` symlink would read whatever it names there: a
+    host secret, or a device that never ends (/dev/zero: an unbounded read the
+    harness never returns from). A FIFO stands in for the device: open() on it
+    blocks, so a snapshot that follows the link hangs instead of returning.
+    """
+    fifo = tmp_path / "never-ends"
+    os.mkfifo(fifo)
+    (repo / ".env").symlink_to(fifo)
+    result = {}
+    worker = threading.Thread(target=lambda: result.update(s=permissions.snapshot(run)), daemon=True)
+    worker.start()
+    worker.join(10)
+    if worker.is_alive():
+        os.close(os.open(fifo, os.O_WRONLY | os.O_NONBLOCK))   # let the stuck read finish
+        pytest.fail("snapshot followed the .env symlink and blocked")
+    assert result["s"].ignored[".env"] == permissions.Link(str(fifo))
+
+
+def test_env_symlink_is_restored_as_a_symlink_never_as_its_target(run, repo, tmp_path):
+    """Rolling back a symlinked .env puts the link back; it never copies what it points at in."""
+    secret = tmp_path / "shared.env"
+    secret.write_text("SECRET=1\n")
+    (repo / ".env").symlink_to(secret)
+
+    def replace_link():
+        (repo / ".env").unlink()
+        (repo / ".env").write_text("HIJACKED=1\n")
+
+    with pytest.raises(permissions.PermissionBreach, match=r"\.env"):
+        enforce(run, BUILDER, replace_link)
+    assert (repo / ".env").is_symlink()
+    assert os.readlink(repo / ".env") == str(secret)
+    assert secret.read_text() == "SECRET=1\n"
+
+
+def test_oversized_env_is_fingerprinted_not_read(run, repo, monkeypatch):
+    """A huge (or sparse, terabyte-sized) .env must not be read into memory, yet a change still shows."""
+    monkeypatch.setattr(permissions, "MAX_WATCHED_BYTES", 16)
+    (repo / ".env").write_text("A" * 64)
+    before = permissions.snapshot(run)
+    assert not isinstance(before.ignored[".env"], bytes)
+    with pytest.raises(permissions.PermissionBreach, match=r"\.env.*could not restore"):
+        enforce(run, BUILDER, lambda: (repo / ".env").write_text("B" * 64))
 
 
 def test_nested_env_is_never_restored_through_a_symlinked_dir(run, repo, tmp_path):
